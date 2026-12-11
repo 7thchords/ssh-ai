@@ -44,9 +44,11 @@ const server = http.createServer((request, response) => {
     if (!hasToolResult) {
       const command = userText.includes('写文件')
         ? 'rm -rf /tmp/mock-test'
-        : userText.includes('nginx')
-          ? 'systemctl status nginx --no-pager -l'
-          : 'uptime';
+        : userText.includes('重启 nginx')
+          ? 'systemctl restart nginx'
+          : userText.includes('nginx')
+            ? 'systemctl status nginx --no-pager -l'
+            : 'uptime';
       sendChunk(response, { choices: [{ delta: { role: 'assistant', content: '我先执行一条命令确认现状。' } }] });
       sendChunk(response, {
         choices: [
@@ -74,9 +76,11 @@ const server = http.createServer((request, response) => {
     const toolMessage = [...messages].reverse().find((message) => message.role === 'tool')?.content || '';
     const final = toolMessage.includes('策略拒绝')
       ? '结论：命令被只读策略拒绝，说明当前模式无法执行写操作。请切换到读写模式后再试。'
-      : toolMessage.includes('exit_code: 3')
-        ? '结论：nginx 处于 failed 状态，需要查看 journalctl 进一步定位。'
-        : '结论：系统负载正常（0.08 / 0.11 / 0.09），没有异常。';
+      : toolMessage.includes('systemctl restart nginx')
+        ? '结论：nginx 已重启，服务状态正常。'
+        : toolMessage.includes('exit_code: 3')
+          ? '结论：nginx 处于 failed 状态，需要查看 journalctl 进一步定位。'
+          : '结论：系统负载正常（0.08 / 0.11 / 0.09），没有异常。';
     for (const char of final) {
       sendChunk(response, { choices: [{ delta: { content: char } }] });
     }
