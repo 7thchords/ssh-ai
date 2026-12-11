@@ -1,0 +1,148 @@
+const { app, BrowserWindow, Menu, dialog, shell } = require('electron');
+const fs = require('node:fs');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+
+// 窗口切到后台、最小化或被其他窗口遮挡时，Chromium 默认会节流定时器，
+// 流式输出会停住。这里关掉节流，让打字队列在后台也能继续跑完。
+app.commandLine.appendSwitch('disable-background-timer-throttling');
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
+
+let started = null;
+let mainWindow = null;
+let logFile = null;
+const smoke = process.env.SSH_AI_SMOKE === '1';
+
+function startupLog(message) {
+  try {
+    if (!logFile) {
+      const dir = app.getPath('userData');
+      fs.mkdirSync(dir, { recursive: true });
+      logFile = path.join(dir, 'startup.log');
+    }
+    fs.appendFileSync(logFile, `[${new Date().toISOString()}] ${message}\n`);
+  } catch {
+    /* logging must never prevent the app from starting */
+  }
+}
+
+process.on('uncaughtException', (error) => {
+  startupLog(`uncaughtException: ${error && error.stack ? error.stack : String(error)}`);
+});
+process.on('unhandledRejection', (reason) => {
+  startupLog(`unhandledRejection: ${reason && reason.stack ? reason.stack : String(reason)}`);
+});
+
+startupLog(`main loaded, argv=${JSON.stringify(process.argv)}`);
+
+if (!app.requestSingleInstanceLock()) {
+  startupLog('single instance lock not acquired, quitting');
+  app.quit();
+}
+
+app.on('second-instance', () => {
+  if (!mainWindow) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.focus();
+});
+
+async function boot() {
+  process.env.SSH_AI_DATA_DIR = process.env.SSH_AI_DATA_DIR || path.join(app.getPath('userData'), 'data');
+  process.env.SSH_AI_WEB_DIST = process.env.SSH_AI_WEB_DIST || path.join(__dirname, '..', 'web', 'dist');
+  process.env.SSH_AI_LOG_LEVEL = process.env.SSH_AI_LOG_LEVEL || 'warn';
+
+  startupLog(`boot: dataDir=${process.env.SSH_AI_DATA_DIR}, webDist=${process.env.SSH_AI_WEB_DIST}`);
+  const entry = pathToFileURL(path.join(__dirname, '..', 'server', 'dist', 'index.js')).href;
+  const serverModule = await import(entry);
+  startupLog('boot: server module imported');
+  started = await serverModule.startServer({ port: 0 });
+  startupLog(`boot: server started on port ${started.port}`);
+  return started.port;
+}
+
+function createWindow(port) {
+  Menu.setApplicationMenu(null);
+  mainWindow = new BrowserWindow({
+    width: 1320,
+    height: 860,
+    minWidth: 1040,
+    minHeight: 660,
+    backgroundColor: '#0a0c10',
+    title: 'SSH AI',
+    show: !smoke,
+    autoHideMenuBar: true,
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false,
+    },
+  });
+
+  mainWindow.loadURL(`http://127.0.0.1:${port}`);
+  startupLog(`window created for http://127.0.0.1:${port}`);
+
+  mainWindow.webContents.on('did-finish-load', () => startupLog('window did-finish-load'));
+  mainWindow.webContents.on('did-fail-load', (_event, code, description, url) => {
+    startupLog(`window did-fail-load ${code} ${description} ${url}`);
+  });
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    startupLog(`render-process-gone ${JSON.stringify(details)}`);
+  });
+
+  if (smoke) {
+    mainWindow.webContents.once('did-finish-load', () => {
+      console.log('smoke: window loaded');
+      setTimeout(() => app.quit(), 1500);
+    });
+  }
+
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    void shell.openExternal(url);
+    return { action: 'deny' };
+  });
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
+}
+
+app.whenReady().then(async () => {
+  startupLog('app ready');
+  try {
+    const port = await boot();
+    createWindow(port);
+  } catch (error) {
+    startupLog(`boot failed: ${error && error.stack ? error.stack : String(error)}`);
+    dialog.showErrorBox('SSH AI 启动失败', error && error.stack ? error.stack : String(error));
+    app.quit();
+  }
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0 && started) createWindow(started.port);
+  });
+});
+
+app.on('window-all-closed', () => {
+  startupLog('window-all-closed');
+  if (process.platform !== 'darwin') app.quit();
+});
+
+app.on('child-process-gone', (_event, details) => {
+  startupLog(`child-process-gone ${JSON.stringify(details)}`);
+});
+
+let shuttingDown = false;
+app.on('before-quit', (event) => {
+  startupLog('before-quit');
+  if (shuttingDown || !started) return;
+  event.preventDefault();
+  shuttingDown = true;
+  const instance = started;
+  started = null;
+  instance
+    .close()
+    .catch(() => undefined)
+    .finally(() => app.quit());
+});

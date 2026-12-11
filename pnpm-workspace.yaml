@@ -1,0 +1,7 @@
+nodeLinker: hoisted
+storeDir: .pnpm-store
+cacheDir: .pnpm-cache
+verifyDepsBeforeRun: false
+onlyBuiltDependencies:
+  - esbuild
+  - electron
